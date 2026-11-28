@@ -1,0 +1,57 @@
+17:06:28 candidate itsmlab.local/lab6-candidate:3b62d5ffdf6b, stable ghcr.io/swasik/svcdesk-v2-seeded:2.0.0, strategy canary
+17:06:28 config: SLO window 30d; availability 0.995 (max burn 10); latency 0.99 under 0.21s (max burn 10); min_requests 150; interval 5s; timeout 170s; steps 10 50 % for 45 20 s
+17:06:28 Prometheus http://prometheus:9090; Caddy admin http://edge:2019
+17:06:28 weights now 100 0 0
+17:06:28 action [closed-loop] keep stable serving while preparing the candidate
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreate 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreated 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Starting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Started 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Waiting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Healthy 
+17:06:29 svcdesk-canary runs itsmlab.local/lab6-candidate:3b62d5ffdf6b
+17:06:30 action [closed-loop] start svcdesk-canary with the candidate; health is readiness only
+17:06:30 weights now 0 0 100
+17:06:30 action [closed-loop] route user requests through nginx shadow; candidate answers are discarded
+17:06:35 action [read-only] query Prometheus for canary target health before shadow evaluation
+17:06:35 action [read-only] read shadow SLIs at 3s: 85 searches, 0 errors, 0 slow
+17:06:40 action [read-only] read shadow SLIs at 8s: 285 searches, 1 errors, 0 slow
+17:06:45 action [read-only] read shadow SLIs at 13s: 484 searches, 1 errors, 0 slow
+17:06:50 action [read-only] read shadow SLIs at 18s: 685 searches, 2 errors, 0 slow
+17:06:50 shadow passed: 685 completed candidate searches and 4 fresh build samples
+17:06:50 weights now 100 0 0
+17:06:50 action [closed-loop] end shadow phase and restore stable-only routing
+17:06:50 telemetry unavailable: total-request metric returned status 2
+17:06:50 step baseline: retrying until complete fresh telemetry is available
+17:06:56 action [read-only] read fresh canary counter baselines before 10% step
+17:06:56 weights now 90 10 0
+17:06:56 action [closed-loop] set weighted canary step to 10%
+17:07:01 action [read-only] read 10% canary SLIs at 3s: 0 searches, 0 errors, 0 slow
+17:07:06 action [read-only] read 10% canary SLIs at 8s: 20 searches, 0 errors, 0 slow
+17:07:11 action [read-only] read 10% canary SLIs at 13s: 40 searches, 0 errors, 0 slow
+17:07:16 action [read-only] read 10% canary SLIs at 18s: 60 searches, 0 errors, 0 slow
+17:07:21 action [read-only] read 10% canary SLIs at 23s: 80 searches, 0 errors, 0 slow
+17:07:27 action [read-only] read 10% canary SLIs at 28s: 100 searches, 1 errors, 0 slow
+17:07:32 action [read-only] read 10% canary SLIs at 34s: 120 searches, 1 errors, 0 slow
+17:07:37 action [read-only] read 10% canary SLIs at 39s: 140 searches, 2 errors, 0 slow
+17:07:42 action [read-only] read 10% canary SLIs at 44s: 160 searches, 2 errors, 0 slow
+17:07:47 action [read-only] read 10% canary SLIs at 49s: 180 searches, 2 errors, 0 slow
+17:07:47 canary step 10% passed: 180 searches; availability 0.01111111111 <= 0.05; latency 0 <= 0.1
+17:07:47 weights now 100 0 0
+17:07:47 action [closed-loop] pause candidate traffic and route all user requests to stable
+17:07:47 telemetry unavailable: total-request metric returned status 2
+17:07:47 step baseline: retrying until complete fresh telemetry is available
+17:07:52 action [read-only] read fresh canary counter baselines before 50% step
+17:07:52 weights now 50 50 0
+17:07:52 action [closed-loop] set weighted canary step to 50%
+17:07:58 action [read-only] read 50% canary SLIs at 3s: 0 searches, 0 errors, 0 slow
+17:08:03 action [read-only] read 50% canary SLIs at 9s: 69 searches, 0 errors, 0 slow
+17:08:08 action [read-only] read 50% canary SLIs at 14s: 169 searches, 1 errors, 0 slow
+17:08:13 action [read-only] read 50% canary SLIs at 19s: 269 searches, 1 errors, 0 slow
+17:08:18 action [read-only] read 50% canary SLIs at 24s: 369 searches, 2 errors, 0 slow
+17:08:18 canary step 50% passed: 369 searches; availability 0.005420054201 <= 0.05; latency 0 <= 0.1
+17:08:18 weights now 0 100 0
+17:08:18 action [closed-loop] set Caddy weights 0/100/0 to promote the candidate
+17:08:18 record: /tmp/itsmlab6-b7xduxq5/run-3-rc.3/record/CHANGE.md
+17:08:18 Prometheus queries: 133
+17:08:18 outcome: promoted - shadow and all weighted canary steps passed; final canary served 369 requests at 50% (111 s)

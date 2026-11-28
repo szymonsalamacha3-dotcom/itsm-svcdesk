@@ -21,6 +21,7 @@ if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
   echo "deploy.sh: needs bash 4 or newer (macOS ships 3.2: brew install bash, or run it with itsmlab release 6)" >&2
   exit 1
 fi
+source "$(dirname "${BASH_SOURCE[0]}")/deploy-telemetry.sh"
 
 # --- arguments ----------------------------------------------------------------------------------------------------
 if [[ $# -ne 1 || -z ${1:-} || $1 == -* ]]; then
@@ -62,6 +63,8 @@ now_s() { date -u +%s; }
 STARTED=$(now_utc)
 STARTED_S=$(now_s)
 elapsed_s() { echo $(( $(now_s) - STARTED_S )); }
+PROM_QUERY_COUNTER_FILE=$(mktemp "${TMPDIR:-/tmp}/lab6-prometheus-queries.XXXXXX") \
+  || die "could not create the temporary Prometheus query counter"
 
 # calc <expression>: floating-point arithmetic, which bash does not have.   calc '10 * (1 - 0.995)'  ->  0.05
 calc() { awk "BEGIN { printf \"%.10g\n\", ($1) }"; }
@@ -245,7 +248,7 @@ start_canary() {
 # --- Prometheus -----------------------------------------------------------------------------------------------------
 # prom_query <PromQL> [<time>]: one instant query against your Prometheus, evaluated now or at <time> (Unix seconds).
 # The query must return exactly one number (use sum(...) around a vector). Prints it and returns:
-#   0  a number (possibly +Inf);
+#   0  one finite numeric value;
 #   1  Prometheus did not answer, refused the query, or returned more than one series;
 #   2  NO DATA: an empty result, or NaN (0 divided by 0: nothing to count yet).
 # 2 is not a pass and not a failure: what it means for your gate is your decision (the empty-data case, R-28).
@@ -255,30 +258,14 @@ start_canary() {
 # in one query, or give every query of one look the same <time>, a second or two in the past (trap 4):
 #   at=$(( $(now_s) - 2 )); n=$(prom_query "$q_all" "$at") && bad=$(prom_query "$q_5xx" "$at") || ...
 prom_query() {
-  local body n value
+  local body
+  printf x >>"$PROM_QUERY_COUNTER_FILE" || { log "prom_query: could not update the query counter"; return 1; }
   local -a at=()
   [[ -n ${2:-} ]] && at=(--data-urlencode "time=$2")
   body=$(curl -sS --fail-with-body --max-time 5 "${PROMETHEUS_URL%/}/api/v1/query" --data-urlencode "query=$1" \
     ${at[@]+"${at[@]}"} 2>&1) \
     || { log "prom_query: no answer from $PROMETHEUS_URL, or an error: ${body:0:300}"; return 1; }
-  [[ $(jq -r '.status' <<<"$body" 2>/dev/null) == success ]] \
-    || { log "prom_query: ${body:0:300}"; return 1; }
-  case $(jq -r '.data.resultType' <<<"$body") in
-    scalar) value=$(jq -r '.data.result[1]' <<<"$body") ;;
-    vector)
-      n=$(jq '.data.result | length' <<<"$body")
-      (( n == 0 )) && return 2
-      (( n == 1 )) || { log "prom_query: $n series, expected one (aggregate with sum): $1"; return 1; }
-      value=$(jq -r '.data.result[0].value[1]' <<<"$body") ;;
-    *) log "prom_query: a range or string result, expected one number: $1"; return 1 ;;
-  esac
-  case $value in
-    NaN) return 2 ;;
-    Inf|+Inf|-Inf) log "prom_query: non-finite result for $1"; return 1 ;;
-  esac
-  [[ $value =~ ^[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$ ]] \
-    || { log "prom_query: invalid numeric result '$value' for $1"; return 1; }
-  printf '%s\n' "$value"
+  telemetry_parse_prometheus_response "$body" "$1"
 }
 
 # --- the change record (R-23, R-24, R-27) ---------------------------------------------------------------------------
@@ -515,6 +502,8 @@ finish() {
       || die "finish $outcome, but flag $FLAG_NAME is ${FLAG_CURRENT_PERCENT}%, expected ${expected_percent}%"
   fi
   write_record "$outcome" "$reason"
+  PROM_QUERY_COUNT=$(wc -c <"$PROM_QUERY_COUNTER_FILE" | tr -d '[:space:]')
+  log "Prometheus queries: $PROM_QUERY_COUNT"
   log "outcome: $outcome - $reason ($(elapsed_s) s)"
   if [[ $outcome == promoted ]]; then exit 0; else exit 3; fi
 }
@@ -524,6 +513,7 @@ on_exit() {
   if (( RECORD_WRITTEN == 0 )); then
     log "exited with status $rc before finish: no record, no outcome (R-15, R-23)"
   fi
+  rm -f "$PROM_QUERY_COUNTER_FILE"
 }
 trap on_exit EXIT
 
@@ -546,6 +536,7 @@ if [[ $RELEASE_STRATEGY == flag ]]; then
 fi
 FRESHNESS_LIMIT_S=12
 GATE_DEADLINE_S=$(( TIMEOUT_S - 15 ))
+LAST_TELEMETRY_REJECTION=
 (( SHADOW_MIN_REQUESTS > 120 )) || die "shadow.min_requests must exceed the hang limit of 120"
 
 rollback() {
@@ -569,105 +560,49 @@ read_metric() {
   fi
 }
 
-query_failed() {
-  local rc=$1 context=$2
-  if (( rc != 2 )); then
-    rollback "Prometheus query failed during $context; gate failed closed"
-  fi
-}
-
-fresh_timestamp() {
-  check "$1 <= $2 && $2 - $1 <= $FRESHNESS_LIMIT_S"
-}
-
 capture_step_baseline() {
-  local stable_since=$1 at ts rc waited
+  local stable_since=$1 at
   while true; do
-    if check "$(elapsed_s) >= $GATE_DEADLINE_S"; then
-      rollback "release deadline expired while waiting for a fresh step baseline"
+    if ! telemetry_retry_allowed "$(elapsed_s)" "$GATE_DEADLINE_S"; then
+      rollback "release deadline expired while waiting for a complete fresh step baseline; last telemetry rejection: ${LAST_TELEMETRY_REJECTION:-none}"
     fi
     at=$(( $(now_s) - 2 ))
-    if read_metric BASE_TS "max(timestamp($TOTAL_METRIC))" "$at"; then
-      if fresh_timestamp "$BASE_TS" "$at" && check "$BASE_TS >= $stable_since"; then
-        if read_metric STEP_BASE_TOTAL "sum($TOTAL_METRIC)" "$at"; then
-          :
-        else
-          rc=$?
-          query_failed "$rc" "step total-request baseline"
-          rollback "total-request series is empty at the step boundary"
-        fi
-        if read_metric STEP_BASE_ERRORS "sum($ERROR_METRIC) or vector(0)" "$at"; then
-          :
-        else
-          rc=$?
-          query_failed "$rc" "step error baseline"
-          rollback "cannot establish the error baseline"
-        fi
-        if read_metric STEP_BASE_GOOD "sum($GOOD_BUCKET_METRIC) or vector(0)" "$at"; then
-          :
-        else
-          rc=$?
-          query_failed "$rc" "step latency baseline"
-          rollback "cannot establish the latency baseline"
-        fi
-        BASE_EVAL_AT=$at
-        return 0
-      fi
-    else
-      rc=$?
-      query_failed "$rc" "step baseline timestamp"
+    if telemetry_collect_gate_metrics "$at" "$stable_since"; then
+      STEP_BASE_TOTAL=$GATE_TOTAL
+      STEP_BASE_ERRORS=$GATE_ERRORS
+      STEP_BASE_GOOD=$GATE_GOOD
+      BASE_EVAL_AT=$at
+      return 0
     fi
-    waited=$(( $(now_s) - stable_since ))
-    if (( waited >= 25 )); then
-      rollback "no fresh canary counter scrape after stable-only routing"
-    fi
-    log "step baseline: waiting for a scrape after stable-only routing"
+    log "step baseline: retrying until complete fresh telemetry is available"
     sleep "$INTERVAL_S"
   done
 }
 
 capture_flag_step_baseline() {
-  local at rc waited
+  local at waited rc
   while true; do
-    if check "$(elapsed_s) >= $GATE_DEADLINE_S"; then
-      rollback "release deadline expired while waiting for a fresh flag-on baseline"
-    fi
-    at=$(( $(now_s) - 2 ))
-    if read_metric BASE_TS "max(timestamp($TOTAL_METRIC))" "$at"; then
-      if fresh_timestamp "$BASE_TS" "$at" && check "$BASE_TS >= $FLAG_CHANGE_S"; then
-        if read_metric STEP_BASE_TOTAL "sum($TOTAL_METRIC)" "$at"; then
-          :
-        else
-          rc=$?
-          query_failed "$rc" "flag-on total-request baseline"
-          rollback "flag-on total-request series is empty at the step boundary"
-        fi
-        if read_metric STEP_BASE_ERRORS "sum($ERROR_METRIC) or vector(0)" "$at"; then
-          :
-        else
-          rc=$?
-          query_failed "$rc" "flag-on error baseline"
-          rollback "cannot establish the flag-on error baseline"
-        fi
-        if read_metric STEP_BASE_GOOD "sum($GOOD_BUCKET_METRIC) or vector(0)" "$at"; then
-          :
-        else
-          rc=$?
-          query_failed "$rc" "flag-on latency baseline"
-          rollback "cannot establish the flag-on latency baseline"
-        fi
-        BASE_EVAL_AT=$at
-        return 0
-      fi
-    else
-      rc=$?
-      query_failed "$rc" "flag-on baseline timestamp"
+    if ! telemetry_retry_allowed "$(elapsed_s)" "$GATE_DEADLINE_S"; then
+      rollback "release deadline expired while waiting for a complete fresh flag-on baseline; last telemetry rejection: ${LAST_TELEMETRY_REJECTION:-none}"
     fi
     waited=$(( $(now_s) - FLAG_CHANGE_S ))
     if (( waited >= 25 )); then
-      rollback "no fresh flag-on counter scrape after setting $FLAG_NAME to ${FLAG_CURRENT_PERCENT}%"
+      rollback "no complete fresh flag-on baseline after setting $FLAG_NAME to ${FLAG_CURRENT_PERCENT}%; last telemetry rejection: ${LAST_TELEMETRY_REJECTION:-none}"
     fi
-    log "flag step baseline: waiting for fresh feature_flag_variant=on samples"
+    at=$(( $(now_s) - 2 ))
+    if telemetry_collect_gate_metrics "$at" "$FLAG_CHANGE_S"; then
+      STEP_BASE_TOTAL=$GATE_TOTAL
+      STEP_BASE_ERRORS=$GATE_ERRORS
+      STEP_BASE_GOOD=$GATE_GOOD
+      BASE_EVAL_AT=$at
+      return 0
+    else
+      rc=$?
+      if (( rc != 2 )); then
+        rollback "invalid flag-on baseline telemetry at ${FLAG_CURRENT_PERCENT}%: ${LAST_TELEMETRY_REJECTION:-unknown}"
+      fi
+    fi
+    log "flag step baseline: retrying until complete fresh on-variant telemetry is available"
     sleep "$INTERVAL_S"
   done
 }
@@ -680,10 +615,12 @@ TOTAL_METRIC="http_server_request_duration_seconds_count{job=\"svcdesk\",track=\
 ERROR_METRIC="http_server_request_duration_seconds_count{job=\"svcdesk\",track=\"canary\",http_route=\"/kb/search\",http_response_status_code=~\"5..\"${FLAG_VARIANT_MATCH}}"
 GOOD_BUCKET_METRIC="http_server_request_duration_seconds_bucket{job=\"svcdesk\",track=\"canary\",http_route=\"/kb/search\",le=\"$LATENCY_THRESHOLD_S\"${FLAG_VARIANT_MATCH}}"
 BUILD_INFO_METRIC='svcdesk_build_info{job="svcdesk",track="canary"}'
+UP_METRIC='up{job="svcdesk",track="canary"}'
 
 set_weights 100 0 0 || die "could not establish stable-only routing"
 record_action closed-loop "keep stable serving while preparing the candidate"
 start_canary "$CANDIDATE" || die "the candidate did not start"
+CANARY_READY_S=$(now_s)
 record_action closed-loop "start svcdesk-canary with the candidate; health is readiness only"
 
 if [[ $RELEASE_STRATEGY == flag ]]; then
@@ -697,13 +634,15 @@ record_action closed-loop "route user requests through nginx shadow; candidate a
 SHADOW_STARTED_S=$(now_s)
 SHADOW_PASSED=0
 TARGET_READ_RECORDED=0
+TARGET_LAST_SAMPLE_S=-1
+TARGET_DOWN_COUNT=0
 SHADOW_PREV_TOTAL=-1
 SHADOW_PREV_ERRORS=-1
 SHADOW_PREV_GOOD=-1
 
 while (( SHADOW_PASSED == 0 )); do
-  if check "$(elapsed_s) >= $GATE_DEADLINE_S"; then
-    rollback "release deadline expired while validating shadow evidence"
+  if ! telemetry_retry_allowed "$(elapsed_s)" "$GATE_DEADLINE_S"; then
+    rollback "release deadline expired while validating shadow evidence; last telemetry rejection: ${LAST_TELEMETRY_REJECTION:-none}"
   fi
   sleep "$INTERVAL_S"
   EVAL_AT=$(( $(now_s) - 2 ))
@@ -715,66 +654,46 @@ while (( SHADOW_PASSED == 0 )); do
     record_action read-only "query Prometheus for canary target health before shadow evaluation"
     TARGET_READ_RECORDED=1
   fi
-  if read_metric CANARY_UP 'min(up{job="svcdesk",track="canary"})' "$EVAL_AT"; then
-    if ! check "$CANARY_UP == 1"; then
-      rollback "canary scrape target is down during shadow validation"
-    fi
+  if telemetry_target_observation "$EVAL_AT"; then
+    :
   else
     rc=$?
-    query_failed "$rc" "shadow target readiness"
-    if (( SHADOW_ELAPSED >= 25 )); then
-      rollback "shadow has no canary target evidence after ${SHADOW_ELAPSED}s"
+    if (( rc == 1 )); then
+      rollback "canary target is confirmed down during shadow validation"
     fi
-    log "shadow: waiting for the first fresh canary scrape"
+    log "shadow: candidate remains isolated while waiting for fresh post-start target telemetry"
     continue
   fi
 
   if read_metric BUILD_TS "max(timestamp($BUILD_INFO_METRIC))" "$EVAL_AT"; then
-    if ! fresh_timestamp "$BUILD_TS" "$EVAL_AT"; then
-      if (( SHADOW_ELAPSED >= 25 )); then rollback "shadow build telemetry is stale"; fi
-      log "shadow: waiting for fresh build telemetry"
+    if ! telemetry_fresh_timestamp "$BUILD_TS" "$EVAL_AT" "$CANARY_READY_S"; then
+      telemetry_reject "build-info sample '$BUILD_TS' is stale or predates candidate startup"
       continue
     fi
   else
     rc=$?
-    query_failed "$rc" "shadow build timestamp"
-    if (( SHADOW_ELAPSED >= 25 )); then rollback "shadow has no fresh build telemetry"; fi
+    telemetry_reject "build-info timestamp query returned status $rc"
     continue
   fi
 
-  if read_metric SHADOW_TOTAL "sum($TOTAL_METRIC)" "$EVAL_AT"; then
-    :
+  if telemetry_collect_gate_metrics "$EVAL_AT" "$CANARY_READY_S"; then
+    SHADOW_TOTAL=$GATE_TOTAL
+    SHADOW_ERRORS=$GATE_ERRORS
+    SHADOW_GOOD=$GATE_GOOD
   else
-    rc=$?
-    query_failed "$rc" "shadow total-request count"
-    if (( SHADOW_ELAPSED >= 25 )); then rollback "shadow total-request series stayed empty"; fi
-    log "shadow: no total-request evidence yet; an empty series is not zero errors"
-    continue
-  fi
-  if read_metric SHADOW_ERRORS "sum($ERROR_METRIC) or vector(0)" "$EVAL_AT"; then
-    :
-  else
-    rc=$?
-    query_failed "$rc" "shadow error count"
-    continue
-  fi
-  if read_metric SHADOW_GOOD "sum($GOOD_BUCKET_METRIC) or vector(0)" "$EVAL_AT"; then
-    :
-  else
-    rc=$?
-    query_failed "$rc" "shadow latency bucket"
+    log "shadow: candidate remains isolated; retrying the complete metric snapshot"
     continue
   fi
   if (( SHADOW_PREV_TOTAL >= 0 )); then
-    if check "$SHADOW_TOTAL < $SHADOW_PREV_TOTAL || $SHADOW_ERRORS < $SHADOW_PREV_ERRORS || $SHADOW_GOOD < $SHADOW_PREV_GOOD"; then
-      rollback "canary counter reset during shadow; fresh evidence is required"
+    if ! telemetry_counters_monotonic "$SHADOW_TOTAL" "$SHADOW_ERRORS" "$SHADOW_GOOD" \
+      "$SHADOW_PREV_TOTAL" "$SHADOW_PREV_ERRORS" "$SHADOW_PREV_GOOD"; then
+      rollback "canary counter reset during shadow; refusing to evaluate evidence across a reset"
     fi
   fi
   SHADOW_PREV_TOTAL=$SHADOW_TOTAL
   SHADOW_PREV_ERRORS=$SHADOW_ERRORS
   SHADOW_PREV_GOOD=$SHADOW_GOOD
   SHADOW_SLOW=$(calc "$SHADOW_TOTAL - $SHADOW_GOOD")
-  if check "$SHADOW_SLOW < 0"; then SHADOW_SLOW=0; fi
   if check "$SHADOW_TOTAL > 0"; then
     SHADOW_ERROR_SHARE=$(calc "$SHADOW_ERRORS / $SHADOW_TOTAL")
     SHADOW_SLOW_SHARE=$(calc "$SHADOW_SLOW / $SHADOW_TOTAL")
@@ -793,25 +712,26 @@ while (( SHADOW_PASSED == 0 )); do
 
   if (( SHADOW_ELAPSED >= PROGRESS_WINDOW_S )); then
     if read_metric BUILD_SAMPLES "sum(count_over_time($BUILD_INFO_METRIC[$PERIOD]))" "$EVAL_AT"; then
-      :
+      if ! telemetry_is_nonnegative "$BUILD_SAMPLES"; then
+        telemetry_reject "build sample count '$BUILD_SAMPLES' is negative or invalid"
+        continue
+      fi
     else
       rc=$?
-      query_failed "$rc" "shadow sample count"
-      if (( SHADOW_ELAPSED >= 25 )); then rollback "shadow has too few fresh build samples"; fi
+      telemetry_reject "build sample count query returned status $rc"
       continue
     fi
-    if read_metric SHADOW_RECENT "sum(increase($TOTAL_METRIC[${PROGRESS_WINDOW_S}s])) or vector(0)" "$EVAL_AT"; then
-      :
+    if read_metric SHADOW_RECENT "sum(increase($TOTAL_METRIC[${PROGRESS_WINDOW_S}s]))" "$EVAL_AT"; then
+      if ! telemetry_is_nonnegative "$SHADOW_RECENT"; then
+        telemetry_reject "shadow throughput sample '$SHADOW_RECENT' is negative or invalid"
+        continue
+      fi
     else
       rc=$?
-      query_failed "$rc" "shadow throughput"
-      if (( SHADOW_ELAPSED >= 25 )); then rollback "shadow throughput evidence is empty"; fi
+      telemetry_reject "shadow throughput query returned status $rc"
       continue
     fi
     SHADOW_PROGRESS_FLOOR=$(calc "$EXPECTED_TRAFFIC_RPS * $PROGRESS_WINDOW_S * 0.25")
-    if check "$SHADOW_ELAPSED >= 25 && $BUILD_SAMPLES < 3"; then
-      rollback "shadow lacks three fresh build scrapes; refusing to pass insufficient evidence"
-    fi
     if check "$BUILD_SAMPLES >= 3 && $SHADOW_RECENT < $SHADOW_PROGRESS_FLOOR"; then
       rollback "shadow candidate throughput stopped: ${SHADOW_RECENT} completed in ${PROGRESS_WINDOW_S}s, expected at least ${SHADOW_PROGRESS_FLOOR}"
     fi
@@ -854,10 +774,11 @@ for step_index in "${!STEP_WEIGHTS[@]}"; do
   STEP_PREV_TOTAL=$STEP_BASE_TOTAL
   STEP_PREV_ERRORS=$STEP_BASE_ERRORS
   STEP_PREV_GOOD=$STEP_BASE_GOOD
+  STEP_HAS_VALID_METRICS=0
   STEP_PASSED=0
 
   while (( STEP_PASSED == 0 )); do
-    if check "$(elapsed_s) >= $GATE_DEADLINE_S"; then
+    if ! telemetry_retry_allowed "$(elapsed_s)" "$GATE_DEADLINE_S"; then
       rollback "release deadline expired during the ${STEP_WEIGHT}% canary step"
     fi
     sleep "$INTERVAL_S"
@@ -866,51 +787,38 @@ for step_index in "${!STEP_WEIGHTS[@]}"; do
     (( STEP_ELAPSED > 0 )) || continue
     PERIOD="${STEP_ELAPSED}s"
 
-    if read_metric CANARY_UP 'min(up{job="svcdesk",track="canary"})' "$EVAL_AT"; then
-      if ! check "$CANARY_UP == 1"; then
-        rollback "canary scrape target is down at ${STEP_WEIGHT}%"
-      fi
+    if telemetry_target_observation "$EVAL_AT"; then
+      :
     else
       rc=$?
-      query_failed "$rc" "canary target readiness"
-      if (( STEP_ELAPSED >= 25 )); then rollback "no canary readiness evidence at ${STEP_WEIGHT}%"; fi
-      continue
+      rollback "canary target telemetry is unhealthy or incomplete at ${STEP_WEIGHT}% (status $rc)"
     fi
     if read_metric BUILD_TS "max(timestamp($BUILD_INFO_METRIC))" "$EVAL_AT"; then
-      if ! fresh_timestamp "$BUILD_TS" "$EVAL_AT"; then
-        rollback "canary build telemetry is stale at ${STEP_WEIGHT}%"
+      if ! telemetry_fresh_timestamp "$BUILD_TS" "$EVAL_AT" "$CANARY_READY_S"; then
+        telemetry_reject "build-info sample '$BUILD_TS' is stale or predates candidate startup at ${STEP_WEIGHT}%"
+        rollback "canary build telemetry is invalid at ${STEP_WEIGHT}%"
       fi
     else
       rc=$?
-      query_failed "$rc" "canary build timestamp"
-      if (( STEP_ELAPSED >= 15 )); then rollback "canary build telemetry is missing at ${STEP_WEIGHT}%"; fi
-      continue
+      telemetry_reject "build-info timestamp query returned status $rc at ${STEP_WEIGHT}%"
+      rollback "canary build telemetry is missing at ${STEP_WEIGHT}%"
     fi
 
-    if read_metric STEP_CURRENT_TOTAL "sum($TOTAL_METRIC)" "$EVAL_AT"; then
-      :
+    if telemetry_collect_gate_metrics "$EVAL_AT" "$STEP_STARTED_S"; then
+      STEP_CURRENT_TOTAL=$GATE_TOTAL
+      STEP_CURRENT_ERRORS=$GATE_ERRORS
+      STEP_CURRENT_GOOD=$GATE_GOOD
+      STEP_HAS_VALID_METRICS=1
     else
       rc=$?
-      query_failed "$rc" "canary total-request count"
-      if (( STEP_ELAPSED >= 25 )); then rollback "canary total-request series stayed empty at ${STEP_WEIGHT}%"; fi
-      log "canary ${STEP_WEIGHT}%: waiting for total-request samples, not interpreting absence as zero errors"
-      continue
+      if telemetry_weighted_metrics_retryable "$rc" "$STEP_HAS_VALID_METRICS" "$STEP_ELAPSED" 25; then
+        log "canary ${STEP_WEIGHT}%: waiting for the first complete fresh scrape after the traffic change"
+        continue
+      fi
+      rollback "incomplete or invalid metric snapshot at ${STEP_WEIGHT}%: ${LAST_TELEMETRY_REJECTION:-unknown}"
     fi
-    if read_metric STEP_CURRENT_ERRORS "sum($ERROR_METRIC) or vector(0)" "$EVAL_AT"; then
-      :
-    else
-      rc=$?
-      query_failed "$rc" "canary error count"
-      continue
-    fi
-    if read_metric STEP_CURRENT_GOOD "sum($GOOD_BUCKET_METRIC) or vector(0)" "$EVAL_AT"; then
-      :
-    else
-      rc=$?
-      query_failed "$rc" "canary latency bucket"
-      continue
-    fi
-    if check "$STEP_CURRENT_TOTAL < $STEP_PREV_TOTAL || $STEP_CURRENT_ERRORS < $STEP_PREV_ERRORS || $STEP_CURRENT_GOOD < $STEP_PREV_GOOD"; then
+    if ! telemetry_counters_monotonic "$STEP_CURRENT_TOTAL" "$STEP_CURRENT_ERRORS" "$STEP_CURRENT_GOOD" \
+      "$STEP_PREV_TOTAL" "$STEP_PREV_ERRORS" "$STEP_PREV_GOOD"; then
       rollback "canary counter reset during the ${STEP_WEIGHT}% step; evidence is insufficient"
     fi
     STEP_PREV_TOTAL=$STEP_CURRENT_TOTAL
@@ -919,8 +827,10 @@ for step_index in "${!STEP_WEIGHTS[@]}"; do
     STEP_TOTAL=$(calc "$STEP_CURRENT_TOTAL - $STEP_BASE_TOTAL")
     STEP_ERRORS=$(calc "$STEP_CURRENT_ERRORS - $STEP_BASE_ERRORS")
     STEP_GOOD=$(calc "$STEP_CURRENT_GOOD - $STEP_BASE_GOOD")
+    if ! check "$STEP_ERRORS >= 0 && $STEP_GOOD >= 0 && $STEP_ERRORS <= $STEP_TOTAL && $STEP_GOOD <= $STEP_TOTAL"; then
+      rollback "counter domain violation during the ${STEP_WEIGHT}% step: errors=$STEP_ERRORS, good=$STEP_GOOD, total=$STEP_TOTAL"
+    fi
     STEP_SLOW=$(calc "$STEP_TOTAL - $STEP_GOOD")
-    if check "$STEP_SLOW < 0"; then STEP_SLOW=0; fi
     if check "$STEP_TOTAL > 0"; then
       STEP_ERROR_SHARE=$(calc "$STEP_ERRORS / $STEP_TOTAL")
       STEP_SLOW_SHARE=$(calc "$STEP_SLOW / $STEP_TOTAL")
@@ -938,17 +848,25 @@ for step_index in "${!STEP_WEIGHTS[@]}"; do
     fi
 
     if (( STEP_ELAPSED >= PROGRESS_WINDOW_S )); then
-      if read_metric STEP_RECENT "sum(increase($TOTAL_METRIC[${PROGRESS_WINDOW_S}s])) or vector(0)" "$EVAL_AT"; then
+      if read_metric STEP_RECENT "sum(increase($TOTAL_METRIC[${PROGRESS_WINDOW_S}s]))" "$EVAL_AT"; then
+        if ! telemetry_is_nonnegative "$STEP_RECENT"; then
+          telemetry_reject "canary throughput sample '$STEP_RECENT' is negative or invalid at ${STEP_WEIGHT}%"
+          rollback "canary throughput telemetry is invalid at ${STEP_WEIGHT}%"
+        fi
+      else
+        rc=$?
+        telemetry_reject "canary throughput query returned status $rc at ${STEP_WEIGHT}%"
+        rollback "${STEP_LABEL} throughput evidence is incomplete at ${STEP_WEIGHT}%"
+      fi
+      STEP_PROGRESS_FLOOR=$(calc "$EXPECTED_TRAFFIC_RPS * $STEP_WEIGHT / 100 * $PROGRESS_WINDOW_S * 0.25")
+      if telemetry_throughput_state "$STEP_RECENT" "$STEP_PROGRESS_FLOOR"; then
         :
       else
         rc=$?
-        query_failed "$rc" "canary throughput"
-        if (( STEP_ELAPSED >= 25 )); then rollback "${STEP_LABEL} throughput evidence is empty at ${STEP_WEIGHT}%"; fi
-        continue
-      fi
-      STEP_PROGRESS_FLOOR=$(calc "$EXPECTED_TRAFFIC_RPS * $STEP_WEIGHT / 100 * $PROGRESS_WINDOW_S * 0.25")
-      if check "$STEP_RECENT < $STEP_PROGRESS_FLOOR"; then
-        rollback "${STEP_LABEL} throughput stopped at ${STEP_WEIGHT}%: ${STEP_RECENT} completed in ${PROGRESS_WINDOW_S}s, expected at least ${STEP_PROGRESS_FLOOR}"
+        if (( rc == 1 )); then
+          rollback "${STEP_LABEL} throughput stopped at ${STEP_WEIGHT}%: ${STEP_RECENT} completed in ${PROGRESS_WINDOW_S}s, expected at least ${STEP_PROGRESS_FLOOR}"
+        fi
+        rollback "${STEP_LABEL} throughput telemetry is invalid at ${STEP_WEIGHT}%"
       fi
     fi
 

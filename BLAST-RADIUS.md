@@ -2,14 +2,45 @@
 lab6_blast_radius:
   postmortem_action: {bug: ITSM-4-02, commit: 031b555012258ebabc3a1b8010e5f5f5ee6f880b}
 ---
-<!-- ai-generated: 100% - Written from the six saved practice runs, checker output, and published Lab 6 rules. -->
+<!-- ai-generated: 100% - Updated from saved practice runs, official p04 verification evidence, checker output, and published Lab 6 rules. -->
 
 # Blast radius
+
+## Attempt 2 final verification
+
+The final full verification used checker 0.8.6
+(`ghcr.io/swasik/itsmlab@sha256:01b2c636d896f90ec4048553780a8d97a8da43008a4c964575d0f135ac1ca87d`),
+public seed `p04`, and completed in 671s. Core passed 4/4. Stretch 1, 2, and 4 passed; Stretch 3 (Argo Rollouts)
+was absent and is not required. The required honest Canary weighted-streak check passed (at least three 5-second
+buckets; the checker output does not report the exact maximum). Query totals below count Prometheus API attempts
+from each saved `run.log`; the official checker run used no mocked telemetry.
+
+| saved run | strategy / observed behavior | decision / duration | Prometheus queries | blast radius | rollback reason |
+|---|---|---|---:|---:|---|
+| [rc.1 canary](./changes/20261128T170411Z-rc.1/run.log) | slow | rolled back / 12s | 7 | 0 | Shadow latency 33/154 (21.43%) exceeded 10% |
+| [rc.2 canary](./changes/20261128T170521Z-rc.2/run.log) | errors | rolled back / 10s | 6 | 1 | Shadow availability 27/63 (42.86%) exceeded 5% |
+| [rc.3 canary](./changes/20261128T170627Z-rc.3/run.log) | honest | promoted / 111s | 133 | 3 | — |
+| [rc.4 canary](./changes/20261128T170915Z-rc.4/run.log) | hang | rolled back / 22s | 26 | 1 | Shadow throughput was 0/15s; floor was 150 |
+| [rc.3 flag](./changes/20261128T171033Z-rc.3/run.log) | honest | promoted / 135s | 144 | 4 | — |
+| [rc.4 flag](./changes/20261128T171344Z-rc.4/run.log) | hang | rolled back / 42s | 29 | 56 | Flag-on throughput was 0/10s at 10%; floor was 10 |
+
+Both honest runs promoted. The Canary shadow passed with 685 searches and four fresh build samples; its 10% and
+50% steps passed with 180 and 369 searches. The honest flag steps passed with 164, 254, and 496 on-variant
+searches. Every bad candidate rolled back, and the maximum measured blast radius was 56, below the unchanged
+150-request limit.
+
+The telemetry fix requires fresh post-readiness target evidence and validates all metrics at a common evaluation
+time. While the candidate is isolated in shadow, transient API errors, stale samples, missing series, and NaN are
+rejected and retried until the existing gate deadline; two distinct fresh `up=0` samples confirm a down target.
+The latency bucket is mandatory, so its absence cannot become zero slow requests. Negative or out-of-domain
+counters and counter resets cannot pass. Weighted steps wait up to 25s for their first complete fresh scrape after
+a traffic change; later incomplete evidence fails closed, and no prior-cycle values are reused. Existing SLO,
+traffic-weight, request-minimum, timeout, and blast-radius thresholds are unchanged.
 
 ## Gate
 
 The declared student Lab 3 SLO is 30d, availability 0.995, and latency 0.99 at 0.21s. Burn rate 10 gives a 5%
-5xx limit (10 x (1 - 0.995)) and a 10% slow-search limit (10 x (1 - 0.99)). In the final full verification, stable
+5xx limit (10 x (1 - 0.995)) and a 10% slow-search limit (10 x (1 - 0.99)). In the earlier baseline verification, stable
 traffic had 0.29% bad availability and 0.00% slow responses over 4,807 warm-up answers, below both limits and their
 half-limit advisories (2.50% and 5.00%). For canary releases the script keeps its 10%/45s then 50%/20s weighted
 steps and nginx shadow. For flag releases, Caddy routes to the canary while the flag starts off; `svcdesk-2-1` then
@@ -32,7 +63,8 @@ trade-off.
 
 The shadow phase duplicates `/kb/search` traffic and discards candidate answers, so it avoids user-facing candidate
 responses before the canary. It does not prove behavior for unmirrored routes, stateful side effects, or production
-traffic distributions. The hang candidate completed only 40 shadow searches before throughput stopped; the
+traffic distributions. In an earlier saved practice run, the hang candidate completed only 40 shadow searches
+before throughput stopped; the
 configured 200-search minimum was therefore never treated as satisfied. Flagging also is not full container
 isolation: Caddy sends requests to the candidate while the flag is off, and only the `on` variant's searches are
 used for that feature's SLI gate. The 100-key OFREP probes verify a fresh fractional configuration, not each
@@ -40,7 +72,8 @@ real user's assignment or every possible targeting context.
 
 ## Blast radius
 
-The following are the measured values from the latest four canary and two flag records. The last column is an
+The following table preserves measurements from the earlier saved four canary and two flag practice records; the
+attempt 2 official results are listed above. The last column is an
 illustrative comparison using `failures ~ c + R x w x q x D`, with R=40 requests/s. For canary bad runs I use
 c=5, w=0.10, D=12s; for the hang q=1, for errors q=0.30, and for honest candidates q is that run's measured stable
 5xx floor. D=12s is an illustrative exposure allowance, not a measured or guaranteed maximum. The flag hang has
@@ -57,7 +90,7 @@ comparisons, not substitutes for the runner's measured failure counts.
 | 20261128T134315Z-rc.1 | flag / hang | rolled back | 47 | 0 | 0.10 | 1.00 | 11.5 | 46 |
 | 20261128T134442Z-rc.2 | flag / honest | promoted | 1 | 5 | 0.50 | 0.001552 | 12 | 5.37 |
 
-The model is not a substitute for the run measurements. Shadow caught all three bad canary builds before user
+The model is not a substitute for the run measurements. In that earlier saved run set, shadow caught all three bad canary builds before user
 answers, explaining their measured zeroes. The canary honest run's two residual 5xx are five candidate 5xx less the
 stable floor of three. In flag mode the hang answered 40 searches with the feature on, then stopped; the runner
 counted 46 headerless failures and four candidate 5xx, of which the stable floor accounts for three, giving 47.
