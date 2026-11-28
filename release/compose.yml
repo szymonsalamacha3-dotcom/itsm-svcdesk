@@ -1,4 +1,4 @@
-# ai-generated: 30% - assistant retained the course stack and added the nginx shadow upstream and Lab 3 settings
+# ai-generated: 45% - assistant retained the course stack and added the nginx shadow and flagd recipes
 # The Lab 6 release stack (RELEASE-SPEC.md R-01 to R-06). Copy it to release/compose.yml in your repository and
 # this stack uses the Lab 3 student histogram and GitHub login.
 #
@@ -24,8 +24,11 @@ x-svcdesk: &svcdesk
     KB_INDEX_URL: http://kb-index:8080
     # The 30-boundary Lab 3 ladder, including its 0.21 s SLO threshold.
     SVCDESK_BUCKETS: "0.005,0.01,0.02,0.03,0.04,0.05,0.06,0.075,0.09,0.1,0.12,0.14,0.16,0.17,0.18,0.19,0.2,0.21,0.22,0.24,0.27,0.3,0.4,0.5,0.75,1,1.5,2,5,10"
+    SVCDESK_V2_FLAGS_URL: http://flagd:8016
   depends_on:
     kb-index:
+      condition: service_started
+    flagd:
       condition: service_started
   restart: unless-stopped
 
@@ -44,6 +47,13 @@ services:
     configs:
       - source: nginx
         target: /etc/nginx/nginx.conf
+
+  flagd:
+    image: ghcr.io/open-feature/flagd:v0.17.0
+    command: ["start", "--uri", "file:/etc/flagd/flags.json"]
+    configs:
+      - source: flags
+        target: /etc/flagd/flags.json
 
   svcdesk-stable:
     <<: *svcdesk
@@ -117,6 +127,18 @@ configs:
             proxy_connect_timeout 200ms;
             proxy_send_timeout 200ms;
             proxy_read_timeout 300ms;
+          }
+        }
+      }
+  flags:
+    content: |
+      {
+        "flags": {
+          "svcdesk-2-1": {
+            "state": "ENABLED",
+            "variants": {"on": true, "off": false},
+            "defaultVariant": "off",
+            "targeting": {"fractional": [["on", 100], ["off", 0]]}
           }
         }
       }

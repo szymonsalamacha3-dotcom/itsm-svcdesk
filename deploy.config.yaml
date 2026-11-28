@@ -1,4 +1,4 @@
-# ai-generated: 65% - assistant adapted the official plan to the student SLO and selected a shadow sample floor
+# ai-generated: 70% - assistant adapted the official plan and configured the Lab 6 fractional flag ramp
 # deploy.config.yaml - the plan and the thresholds of your release (RELEASE-SPEC.md R-07 to R-11).
 # SLO values match the declared Lab 3 student baseline exactly; the gate thresholds follow the published burn-rate
 # bounds. The shadow sample floor is above the hang candidate's maximum completed-search count.
@@ -17,4 +17,9 @@ lab6_deploy:
     - {weight: 50, min_duration: 20s}  # step passes, promote.
   timeout: 170s                        # the script's own deadline, at most 170s (the course kills it at 180 s)
   shadow: {tool: nginx, min_requests: 200} # Shadow requires >120 completed searches plus fresh scrapes
-  flag: null                           # Stretch 2: {name: svcdesk-2-1, steps: [{percent: 10, min_duration: 30s}, ...]}
+  flag:
+    name: svcdesk-2-1
+    steps:
+      - {percent: 10, min_duration: 45s}
+      - {percent: 25, min_duration: 20s}
+      - {percent: 50, min_duration: 20s}

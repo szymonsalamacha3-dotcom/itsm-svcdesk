@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# ai-generated: 75% - assistant adapted the official skeleton and implemented Prometheus gates and nginx shadow rollout
+# ai-generated: 85% - assistant adapted the official skeleton with fail-closed canary, shadow, and flag gates
 #
-# deploy.sh - shadow validation followed by a weighted canary and fail-closed SLO gate.
+# deploy.sh - shadow/canary and fractional-flag releases with fail-closed SLO and throughput gates.
 #
 # The script reads deploy.config.yaml, validates the candidate in nginx shadow traffic before any user exposure,
 # and then evaluates both SLOs and request progress using timestamp-aligned Prometheus samples.
@@ -126,7 +126,27 @@ for d in "${step_durations[@]}"; do
 done
 [[ $SHADOW_TOOL == nginx ]] || die "unsupported shadow tool '$SHADOW_TOOL' (expected nginx)"
 [[ $SHADOW_MIN_REQUESTS =~ ^[0-9]+$ ]] || die "shadow.min_requests must be an integer"
-[[ $RELEASE_STRATEGY == canary ]] || die "this release implements the canary strategy only"
+case $RELEASE_STRATEGY in
+  canary) ;;
+  flag)
+    FLAG_NAME=$(cfg flag.name)
+    mapfile -t FLAG_PERCENTS < <(yq -e '.lab6_deploy.flag.steps[].percent' "$CONFIG_FILE")
+    mapfile -t flag_durations < <(yq -e '.lab6_deploy.flag.steps[].min_duration' "$CONFIG_FILE")
+    (( ${#FLAG_PERCENTS[@]} > 0 && ${#FLAG_PERCENTS[@]} == ${#flag_durations[@]} )) \
+      || die "$CONFIG_FILE: flag.steps must contain matching percent and min_duration entries"
+    STEP_WEIGHTS=("${FLAG_PERCENTS[@]}")
+    STEP_MIN_S=()
+    previous_percent=0
+    for i in "${!FLAG_PERCENTS[@]}"; do
+      percent=${FLAG_PERCENTS[$i]}
+      [[ $percent =~ ^[0-9]+$ ]] && (( percent > previous_percent && percent < 100 )) \
+        || die "$CONFIG_FILE: flag step percentages must be increasing integers from 1 to 99"
+      previous_percent=$percent
+      STEP_MIN_S+=("$(dur_seconds "${flag_durations[$i]}")")
+    done
+    ;;
+  *) die "RELEASE_STRATEGY must be canary or flag, not '$RELEASE_STRATEGY'" ;;
+esac
 
 # time_left_s: seconds until your own deadline (lab6_deploy.timeout). The course kills the script at 180 s, and a
 # killed run has no outcome (R-15): leave yourself the time to roll back and write the record.
@@ -265,7 +285,11 @@ prom_query() {
 # Your decisions about this change, the same for every run. The record check accepts only the values listed.
 CHANGE_TYPE=standard
 RISK=low
-ROLLBACK_PLAN="Set Caddy to 100/0/0 through its admin API; stable keeps running throughout."
+if [[ $RELEASE_STRATEGY == flag ]]; then
+  ROLLBACK_PLAN="Set flag svcdesk-2-1 to 0%; verify flagd serves off; stable keeps running throughout."
+else
+  ROLLBACK_PLAN="Set Caddy to 100/0/0 through its admin API; stable keeps running throughout."
+fi
 
 STABLE_IMAGE=$(jq -r '.services["svcdesk-stable"].image // empty' <<<"$STACK_JSON")
 [[ -n $STABLE_IMAGE ]] || die "the stack has no service svcdesk-stable (R-01)"
@@ -276,16 +300,14 @@ RECORD_WRITTEN=0
 # yaml_str <text>: a quoted YAML string (a JSON string is one).
 yaml_str() { jq -Rn --arg s "$1" '$s'; }
 
-# record_action <autonomy> <what the script did> [<approval>]: one entry of `actions`, stamped now. The autonomy
-# ladder of Lecture 6: read-only, suggest, approve-then-act, closed-loop. approve-then-act needs the approval that
-# existed before the run (a change ticket, a CAB decision): nobody can approve during it (R-24).
-record_action() {
-  local autonomy=$1 text=$2 approval=${3:-} entry
+# record_action_at <autonomy> <UTC timestamp> <what the script did> [<approval>]: one entry in `actions`.
+record_action_at() {
+  local autonomy=$1 at=$2 text=$3 approval=${4:-} entry
   case $autonomy in
     read-only|suggest|approve-then-act|closed-loop) ;;
     *) die "record_action: autonomy '$autonomy' is not one of read-only, suggest, approve-then-act, closed-loop" ;;
   esac
-  entry="{at: $(now_utc), action: $(yaml_str "$text"), autonomy: $autonomy"
+  entry="{at: $at, action: $(yaml_str "$text"), autonomy: $autonomy"
   if [[ $autonomy == approve-then-act ]]; then
     [[ ${#approval} -ge 5 ]] || die "record_action: approve-then-act needs the approval it acts on (R-24)"
     entry+=", approval: $(yaml_str "$approval")"
@@ -294,9 +316,121 @@ record_action() {
   log "action [$autonomy] $text"
 }
 
+record_action() { record_action_at "$1" "$(now_utc)" "$2" "${3:-}"; }
+
+FLAG_CURRENT_PERCENT=100
+FLAG_LAST_MTIME=$STARTED_S
+
+verify_flag_percent() {
+  local percent=$1 i response value on_count total=100 expected tolerance lower upper key attempt=0 valid
+  while (( attempt < 5 )); do
+    on_count=0
+    for (( i = 1; i <= total; i++ )); do
+      key="lab6-${STARTED_S}-${percent}-${attempt}-${i}"
+      response=$(curl -sS --fail-with-body --max-time 2 \
+        "${FLAGD_URL:-http://flagd:8016}/ofrep/v1/evaluate/flags/${FLAG_NAME}" \
+        -H 'Content-Type: application/json' \
+        --data-binary "$(jq -nc --arg key "$key" '{context:{targetingKey:$key}}')" 2>&1) \
+        || { log "flag verification failed for $FLAG_NAME at ${percent}%: ${response:0:200}"; return 1; }
+      value=$(jq -er 'if (.value | type) == "boolean" then (.value | tostring) else error("OFREP value is not boolean") end' \
+        <<<"$response" 2>/dev/null) \
+        || { log "flag verification returned no boolean value for $FLAG_NAME at ${percent}%"; return 1; }
+      [[ $value == true ]] && on_count=$((on_count + 1))
+    done
+    valid=1
+    if (( percent == 0 )); then
+      (( on_count == 0 )) || valid=0
+    elif (( percent == 100 )); then
+      (( on_count == total )) || valid=0
+    else
+      expected=$percent
+      tolerance=$(awk -v p="$percent" 'BEGIN { x=4*sqrt(p*(p/100)*(1-p/100)); printf "%d", int(x+0.999999) }')
+      lower=$(( expected - tolerance ))
+      upper=$(( expected + tolerance ))
+      (( lower < 1 )) && lower=1
+      (( upper > 99 )) && upper=99
+      if (( on_count < lower || on_count > upper )); then valid=0; fi
+    fi
+    if (( valid == 1 )); then
+      FLAG_LAST_VERIFIED_ON=$on_count
+      log "verified flag $FLAG_NAME at ${percent}%: $on_count/$total fresh OFREP evaluations on"
+      return 0
+    fi
+    log "flag $FLAG_NAME at ${percent}% currently returned $on_count/$total on probes; waiting for flagd reload (attempt $((attempt + 1))/5)"
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+  return 1
+}
+
+set_flag_percent() {
+  local percent=$1 reason=$2 temp next_mtime applied_at previous_percent=$FLAG_CURRENT_PERCENT
+  [[ $percent =~ ^[0-9]+$ ]] && (( percent <= 100 )) \
+    || die "set_flag_percent: '$percent' is not an integer from 0 to 100"
+  temp=$(mktemp) || { log "set_flag_percent: could not create a temporary flag file"; return 1; }
+  if ! jq -n --arg name "$FLAG_NAME" --argjson p "$percent" \
+    '{flags:{($name):{state:"ENABLED",variants:{on:true,off:false},defaultVariant:"off",
+    targeting:{fractional:[["on",$p],["off",(100-$p)]]}}}}' >"$temp"; then
+    rm -f "$temp"
+    log "set_flag_percent: could not encode the flag file"
+    return 1
+  fi
+  next_mtime=$(( $(now_s) + 2 ))
+  (( next_mtime > FLAG_LAST_MTIME )) || next_mtime=$(( FLAG_LAST_MTIME + 1 ))
+  if ! chmod 644 "$temp" || ! touch -m -d "@$next_mtime" "$temp"; then
+    rm -f "$temp"
+    log "set_flag_percent: could not set readable mode and a strictly newer timestamp"
+    return 1
+  fi
+  if ! docker compose cp "$temp" "flagd:/etc/flagd/flags.json" >/dev/null 2>&1; then
+    rm -f "$temp"
+    log "set_flag_percent: docker compose cp into flagd failed"
+    return 1
+  fi
+  rm -f "$temp"
+  applied_at=$(now_utc)
+  FLAG_LAST_MTIME=$next_mtime
+  FLAG_CURRENT_PERCENT=$percent
+  FLAG_CHANGE_S=$(now_s)
+  record_action_at closed-loop "$applied_at" \
+    "applied flag $FLAG_NAME at $applied_at: ${previous_percent}% -> ${percent}%; reason: $reason"
+  log "copied flag $FLAG_NAME at ${percent}% with mode 0644 and increasing mtime $next_mtime"
+  if ! verify_flag_percent "$percent"; then
+    return 1
+  fi
+  record_action read-only "verified flag $FLAG_NAME at ${percent}%: $FLAG_LAST_VERIFIED_ON/100 OFREP evaluations on"
+}
+
 # record_body: the prose below the front matter, read by the lecturer (R-27). Write yours: it is the same reasoning
 # for every run, and you may add what this run saw (the variables of the script are in scope).
 record_body() {
+  if [[ $RELEASE_STRATEGY == flag ]]; then
+    cat <<'EOF'
+# Change record
+
+## Why this change type
+
+This is a standard change in the documented Lab 6 procedure. The stable container remains running; the candidate is
+put in place with the feature off, then receives bounded 10%, 25%, and 50% exposure before promotion to 100%.
+Every flag update records the name, UTC copy timestamp, previous and new percentage, reason, and an OFREP read-back
+in this record. The release rollback runbook is release/flag-rollback-runbook.md.
+
+## Risk and what bounds it
+
+The risk is a candidate regression, flagd failing to reload, or shared dependency behavior changing. Each step gates
+only candidate searches whose feature_flag_variant is on, using aligned Prometheus counters, fresh baselines, SLO
+shares, and an on-search throughput floor. Empty, stale, NaN, reset, or inadequate evidence cannot pass. A rollback
+sets svcdesk-2-1 to 0%, checks 100 fresh OFREP evaluations are off, and leaves the stable service running. The
+checker observes user answers independently; no candidate-specific identity is used by the gate.
+
+## The actions and their autonomy
+
+Starting the candidate, applying the predeclared flag percentages, promoting, and rolling back are closed-loop
+actions. The flagd OFREP evaluations and Prometheus reads are read-only verification. No approval or operator action
+during a run is claimed.
+EOF
+    return
+  fi
   cat <<'EOF'
 # Change record
 
@@ -360,10 +494,9 @@ write_record() {
 }
 
 # finish <promoted|rolled-back> <reason>: write the record and exit 0 or 3 (R-15). Call it only once the routing it
-# reports is in place. In a canary run it checks Caddy first - promoted: every upstream but svcdesk-canary at 0;
-# rolled back: svcdesk-canary at 0 - and exits 1, a run without an outcome, when the weights disagree.
+# reports is in place. It verifies the strategy's terminal state before recording an outcome.
 finish() {
-  local outcome=$1 reason=$2 weights canary others
+  local outcome=$1 reason=$2 weights canary others expected_percent
   case $outcome in promoted|rolled-back) ;; *) die "finish: the outcome is promoted or rolled-back, not '$outcome'" ;; esac
   if [[ $RELEASE_STRATEGY == canary ]]; then
     weights=$(weights_by_upstream) || die "finish: could not read Caddy's weights"
@@ -375,6 +508,11 @@ finish() {
     if [[ $outcome == rolled-back ]] && (( ${canary:-0} != 0 )); then
       die "finish rolled-back, but Caddy's weights are: $(tr '\n' ' ' <<<"$weights")- the candidate still takes requests"
     fi
+  else
+    expected_percent=100
+    [[ $outcome == rolled-back ]] && expected_percent=0
+    (( FLAG_CURRENT_PERCENT == expected_percent )) \
+      || die "finish $outcome, but flag $FLAG_NAME is ${FLAG_CURRENT_PERCENT}%, expected ${expected_percent}%"
   fi
   write_record "$outcome" "$reason"
   log "outcome: $outcome - $reason ($(elapsed_s) s)"
@@ -403,14 +541,21 @@ LATENCY_THRESHOLD=$(calc "$LATENCY_MAX_BURN * (1 - $LATENCY_OBJECTIVE)")
 EXPECTED_TRAFFIC_RPS=40
 MIN_BAD_OBSERVATIONS=5
 PROGRESS_WINDOW_S=15
+if [[ $RELEASE_STRATEGY == flag ]]; then
+  PROGRESS_WINDOW_S=10
+fi
 FRESHNESS_LIMIT_S=12
 GATE_DEADLINE_S=$(( TIMEOUT_S - 15 ))
 (( SHADOW_MIN_REQUESTS > 120 )) || die "shadow.min_requests must exceed the hang limit of 120"
 
 rollback() {
   local reason=$1
-  set_weights 100 0 0 || die "could not restore stable-only Caddy weights; refusing to claim rollback"
-  record_action closed-loop "set Caddy weights 100/0/0 to roll back"
+  if [[ $RELEASE_STRATEGY == flag ]]; then
+    set_flag_percent 0 "rollback: $reason" || die "could not verify flag $FLAG_NAME at 0%; refusing to claim rollback"
+  else
+    set_weights 100 0 0 || die "could not restore stable-only Caddy weights; refusing to claim rollback"
+    record_action closed-loop "set Caddy weights 100/0/0 to roll back"
+  fi
   finish rolled-back "$reason"
 }
 
@@ -481,9 +626,59 @@ capture_step_baseline() {
   done
 }
 
-TOTAL_METRIC='http_server_request_duration_seconds_count{job="svcdesk",track="canary",http_route="/kb/search"}'
-ERROR_METRIC='http_server_request_duration_seconds_count{job="svcdesk",track="canary",http_route="/kb/search",http_response_status_code=~"5.."}'
-GOOD_BUCKET_METRIC="http_server_request_duration_seconds_bucket{job=\"svcdesk\",track=\"canary\",http_route=\"/kb/search\",le=\"$LATENCY_THRESHOLD_S\"}"
+capture_flag_step_baseline() {
+  local at rc waited
+  while true; do
+    if check "$(elapsed_s) >= $GATE_DEADLINE_S"; then
+      rollback "release deadline expired while waiting for a fresh flag-on baseline"
+    fi
+    at=$(( $(now_s) - 2 ))
+    if read_metric BASE_TS "max(timestamp($TOTAL_METRIC))" "$at"; then
+      if fresh_timestamp "$BASE_TS" "$at" && check "$BASE_TS >= $FLAG_CHANGE_S"; then
+        if read_metric STEP_BASE_TOTAL "sum($TOTAL_METRIC)" "$at"; then
+          :
+        else
+          rc=$?
+          query_failed "$rc" "flag-on total-request baseline"
+          rollback "flag-on total-request series is empty at the step boundary"
+        fi
+        if read_metric STEP_BASE_ERRORS "sum($ERROR_METRIC) or vector(0)" "$at"; then
+          :
+        else
+          rc=$?
+          query_failed "$rc" "flag-on error baseline"
+          rollback "cannot establish the flag-on error baseline"
+        fi
+        if read_metric STEP_BASE_GOOD "sum($GOOD_BUCKET_METRIC) or vector(0)" "$at"; then
+          :
+        else
+          rc=$?
+          query_failed "$rc" "flag-on latency baseline"
+          rollback "cannot establish the flag-on latency baseline"
+        fi
+        BASE_EVAL_AT=$at
+        return 0
+      fi
+    else
+      rc=$?
+      query_failed "$rc" "flag-on baseline timestamp"
+    fi
+    waited=$(( $(now_s) - FLAG_CHANGE_S ))
+    if (( waited >= 25 )); then
+      rollback "no fresh flag-on counter scrape after setting $FLAG_NAME to ${FLAG_CURRENT_PERCENT}%"
+    fi
+    log "flag step baseline: waiting for fresh feature_flag_variant=on samples"
+    sleep "$INTERVAL_S"
+  done
+}
+
+FLAG_VARIANT_MATCH=''
+if [[ $RELEASE_STRATEGY == flag ]]; then
+  FLAG_VARIANT_MATCH=',feature_flag_variant="on"'
+fi
+TOTAL_METRIC="http_server_request_duration_seconds_count{job=\"svcdesk\",track=\"canary\",http_route=\"/kb/search\"${FLAG_VARIANT_MATCH}}"
+ERROR_METRIC="http_server_request_duration_seconds_count{job=\"svcdesk\",track=\"canary\",http_route=\"/kb/search\",http_response_status_code=~\"5..\"${FLAG_VARIANT_MATCH}}"
+GOOD_BUCKET_METRIC="http_server_request_duration_seconds_bucket{job=\"svcdesk\",track=\"canary\",http_route=\"/kb/search\",le=\"$LATENCY_THRESHOLD_S\"${FLAG_VARIANT_MATCH}}"
 BUILD_INFO_METRIC='svcdesk_build_info{job="svcdesk",track="canary"}'
 
 set_weights 100 0 0 || die "could not establish stable-only routing"
@@ -491,6 +686,12 @@ record_action closed-loop "keep stable serving while preparing the candidate"
 start_canary "$CANDIDATE" || die "the candidate did not start"
 record_action closed-loop "start svcdesk-canary with the candidate; health is readiness only"
 
+if [[ $RELEASE_STRATEGY == flag ]]; then
+  set_flag_percent 0 "dark deployment before routing users to the candidate" \
+    || rollback "could not establish the dark flag state before candidate exposure"
+  set_weights 0 100 0 || die "could not route flag-mode traffic to the dark candidate"
+  record_action closed-loop "route users through the candidate with $FLAG_NAME verified off"
+else
 set_weights 0 0 100 || die "could not activate nginx shadow routing"
 record_action closed-loop "route user requests through nginx shadow; candidate answers are discarded"
 SHADOW_STARTED_S=$(now_s)
@@ -624,20 +825,31 @@ done
 set_weights 100 0 0 || die "could not disable shadow routing"
 record_action closed-loop "end shadow phase and restore stable-only routing"
 ROUTE_STABLE_S=$(now_s)
+fi
 
 for step_index in "${!STEP_WEIGHTS[@]}"; do
   STEP_WEIGHT=${STEP_WEIGHTS[$step_index]}
   STEP_STABLE_WEIGHT=$(( 100 - STEP_WEIGHT ))
   STEP_MINIMUM=${STEP_MIN_S[$step_index]}
-  if (( step_index > 0 )); then
-    set_weights 100 0 0 || die "could not pause the canary between steps"
-    record_action closed-loop "pause candidate traffic and route all user requests to stable"
-    ROUTE_STABLE_S=$(now_s)
+  STEP_LABEL=canary
+  if [[ $RELEASE_STRATEGY == flag ]]; then
+    STEP_LABEL="flag-on"
+    set_flag_percent "$STEP_WEIGHT" "flag ramp step $((step_index + 1)); evaluate only feature_flag_variant=on requests" \
+      || rollback "could not apply or verify flag $FLAG_NAME at ${STEP_WEIGHT}%"
+    capture_flag_step_baseline
+  else
+    if (( step_index > 0 )); then
+      set_weights 100 0 0 || die "could not pause the canary between steps"
+      record_action closed-loop "pause candidate traffic and route all user requests to stable"
+      ROUTE_STABLE_S=$(now_s)
+    fi
+    capture_step_baseline "$ROUTE_STABLE_S"
   fi
-  capture_step_baseline "$ROUTE_STABLE_S"
-  record_action read-only "read canary counter baselines before ${STEP_WEIGHT}% step"
-  set_weights "$STEP_STABLE_WEIGHT" "$STEP_WEIGHT" 0 || die "could not set canary weight ${STEP_WEIGHT}%"
-  record_action closed-loop "set weighted canary step to ${STEP_WEIGHT}%"
+  record_action read-only "read fresh ${STEP_LABEL} counter baselines before ${STEP_WEIGHT}% step"
+  if [[ $RELEASE_STRATEGY == canary ]]; then
+    set_weights "$STEP_STABLE_WEIGHT" "$STEP_WEIGHT" 0 || die "could not set canary weight ${STEP_WEIGHT}%"
+    record_action closed-loop "set weighted canary step to ${STEP_WEIGHT}%"
+  fi
   STEP_STARTED_S=$(now_s)
   STEP_PREV_TOTAL=$STEP_BASE_TOTAL
   STEP_PREV_ERRORS=$STEP_BASE_ERRORS
@@ -716,13 +928,13 @@ for step_index in "${!STEP_WEIGHTS[@]}"; do
       STEP_ERROR_SHARE=0
       STEP_SLOW_SHARE=0
     fi
-    record_action read-only "read ${STEP_WEIGHT}% canary SLIs at ${STEP_ELAPSED}s: ${STEP_TOTAL} searches, ${STEP_ERRORS} errors, ${STEP_SLOW} slow"
+    record_action read-only "read ${STEP_WEIGHT}% ${STEP_LABEL} SLIs at ${STEP_ELAPSED}s: ${STEP_TOTAL} searches, ${STEP_ERRORS} errors, ${STEP_SLOW} slow"
 
     if check "$STEP_ERRORS >= $MIN_BAD_OBSERVATIONS && $STEP_ERROR_SHARE > $AVAILABILITY_THRESHOLD"; then
-      rollback "${STEP_WEIGHT}% availability ${STEP_ERRORS}/${STEP_TOTAL} (${STEP_ERROR_SHARE}) exceeds ${AVAILABILITY_THRESHOLD}"
+      rollback "${STEP_WEIGHT}% ${STEP_LABEL} availability ${STEP_ERRORS}/${STEP_TOTAL} (${STEP_ERROR_SHARE}) exceeds ${AVAILABILITY_THRESHOLD}"
     fi
     if check "$STEP_SLOW >= $MIN_BAD_OBSERVATIONS && $STEP_SLOW_SHARE > $LATENCY_THRESHOLD"; then
-      rollback "${STEP_WEIGHT}% latency ${STEP_SLOW}/${STEP_TOTAL} (${STEP_SLOW_SHARE}) exceeds ${LATENCY_THRESHOLD}"
+      rollback "${STEP_WEIGHT}% ${STEP_LABEL} latency ${STEP_SLOW}/${STEP_TOTAL} (${STEP_SLOW_SHARE}) exceeds ${LATENCY_THRESHOLD}"
     fi
 
     if (( STEP_ELAPSED >= PROGRESS_WINDOW_S )); then
@@ -731,22 +943,29 @@ for step_index in "${!STEP_WEIGHTS[@]}"; do
       else
         rc=$?
         query_failed "$rc" "canary throughput"
-        if (( STEP_ELAPSED >= 25 )); then rollback "canary throughput evidence is empty at ${STEP_WEIGHT}%"; fi
+        if (( STEP_ELAPSED >= 25 )); then rollback "${STEP_LABEL} throughput evidence is empty at ${STEP_WEIGHT}%"; fi
         continue
       fi
       STEP_PROGRESS_FLOOR=$(calc "$EXPECTED_TRAFFIC_RPS * $STEP_WEIGHT / 100 * $PROGRESS_WINDOW_S * 0.25")
       if check "$STEP_RECENT < $STEP_PROGRESS_FLOOR"; then
-        rollback "canary throughput stopped at ${STEP_WEIGHT}%: ${STEP_RECENT} completed in ${PROGRESS_WINDOW_S}s, expected at least ${STEP_PROGRESS_FLOOR}"
+        rollback "${STEP_LABEL} throughput stopped at ${STEP_WEIGHT}%: ${STEP_RECENT} completed in ${PROGRESS_WINDOW_S}s, expected at least ${STEP_PROGRESS_FLOOR}"
       fi
     fi
 
     if check "$STEP_ELAPSED >= $STEP_MINIMUM && $STEP_TOTAL >= $MIN_REQUESTS"; then
-      log "canary step ${STEP_WEIGHT}% passed: ${STEP_TOTAL} searches; availability ${STEP_ERROR_SHARE} <= ${AVAILABILITY_THRESHOLD}; latency ${STEP_SLOW_SHARE} <= ${LATENCY_THRESHOLD}"
+      log "${STEP_LABEL} step ${STEP_WEIGHT}% passed: ${STEP_TOTAL} searches; availability ${STEP_ERROR_SHARE} <= ${AVAILABILITY_THRESHOLD}; latency ${STEP_SLOW_SHARE} <= ${LATENCY_THRESHOLD}"
       STEP_PASSED=1
     fi
   done
 done
 
-set_weights 0 100 0 || die "could not promote the candidate"
-record_action closed-loop "set Caddy weights 0/100/0 to promote the candidate"
-finish promoted "shadow and all weighted steps passed; final canary served ${STEP_TOTAL} requests at ${STEP_WEIGHT}%"
+if [[ $RELEASE_STRATEGY == canary ]]; then
+  set_weights 0 100 0 || die "could not promote the candidate"
+  record_action closed-loop "set Caddy weights 0/100/0 to promote the candidate"
+  PROMOTION_REASON="shadow and all weighted canary steps passed; final canary served ${STEP_TOTAL} requests at ${STEP_WEIGHT}%"
+else
+  set_flag_percent 100 "all configured flag steps passed; promote the candidate" \
+    || rollback "could not apply or verify 100% promotion for $FLAG_NAME"
+  PROMOTION_REASON="all feature-flag steps passed; $FLAG_NAME verified on for 100/100 probes"
+fi
+finish promoted "$PROMOTION_REASON"
