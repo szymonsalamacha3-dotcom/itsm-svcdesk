@@ -1,24 +1,105 @@
-<!-- ai-generated: 100% - Drafted with AI from the saved practice evidence and official release rules. -->
+---
+lab6_blast_radius:
+  postmortem_action: {bug: ITSM-4-02, commit: 031b555012258ebabc3a1b8010e5f5f5ee6f880b}
+---
+<!-- ai-generated: 100% - Written from the six saved practice runs, checker output, and published Lab 6 rules. -->
 
 # Blast radius
 
 ## Gate
 
-This release uses the declared student Lab 3 baseline: a 30d window, availability objective 0.995, and latency objective 0.99 at 0.21 seconds. The configured burn-rate limits produce a 5% 5xx ceiling (10 x (1 - 0.995)) and a 10% slow-search ceiling (10 x (1 - 0.99)). The measured stable traffic was better: 0.27% bad availability and 0.02% over-threshold latency across 4,804 warm-up answers. These are below both the limits and their half-limit advisory values (2.50% and 5.00%), so there was no stable-vs-gate warning. A step cannot pass without 150 canary searches; at 40 searches/s, the 10% step sees about 180 in 45 seconds and the 50% step about 400 in 20 seconds. The gate checks every 5 seconds and requires five bad observations as well as a breached share before failing on errors or latency. Shadow must first collect 200 completed searches and fresh build samples; its throughput check catches a green-health hang that stops serving searches. Empty error data is zero errors only when total-request data is present; absent total data, NaN, resets, stale samples, or insufficient requests fail closed. This favors a safe rollback over promoting on missing evidence.
+The declared student Lab 3 SLO is 30d, availability 0.995, and latency 0.99 at 0.21s. Burn rate 10 gives a 5%
+5xx limit (10 x (1 - 0.995)) and a 10% slow-search limit (10 x (1 - 0.99)). In the final full verification, stable
+traffic had 0.29% bad availability and 0.00% slow responses over 4,807 warm-up answers, below both limits and their
+half-limit advisories (2.50% and 5.00%). For canary releases the script keeps its 10%/45s then 50%/20s weighted
+steps and nginx shadow. For flag releases, Caddy routes to the canary while the flag starts off; `svcdesk-2-1` then
+ramps 10%/45s, 25%/20s, and 50%/20s before promotion to 100%. Each flag step has a fresh post-update Prometheus
+baseline and needs at least 150 completed `feature_flag_variant="on"` searches. It uses the same SLI limits,
+requires five bad observations plus a breached share, polls every 5s, and checks completed-on throughput over a
+10s window at a 25% expected-rate floor. Two scrapes fit that window. At 10%, expected exposure is about 180 on
+searches in 45s, enough to reach the hang's maximum 120 completed on searches before a pass. Empty total data,
+NaN, stale samples, resets, or stopped on-throughput cannot pass; an empty error series is zero only when total
+traffic evidence exists.
+At the expected 40 requests/s, the 10% canary step offers about 180 requests in 45s and the 50% step about 400 in
+20s; flag steps offer about 180, 200, and 400 on-variant requests at their configured 10%, 25%, and 50% exposures.
+The 150-request minimum is a promotion requirement, not a delay before failure: five bad observations and an
+over-limit share can roll back earlier. At 150 observations, a 30%-bad candidate would yield about 45 bad
+responses, compared with about 0.44 at the measured 0.29% stable error floor; the measured stable slow share was
+0.00%. This comparison is illustrative, not a calibrated false-positive rate: the sample is finite and requests
+can be correlated. Each extra 5s look can catch a transient regression and can also trigger an unnecessary
+rollback; polling bounds the wait for the next gate evaluation to one interval, but does not eliminate that
+trade-off.
+
+The shadow phase duplicates `/kb/search` traffic and discards candidate answers, so it avoids user-facing candidate
+responses before the canary. It does not prove behavior for unmirrored routes, stateful side effects, or production
+traffic distributions. The hang candidate completed only 40 shadow searches before throughput stopped; the
+configured 200-search minimum was therefore never treated as satisfied. Flagging also is not full container
+isolation: Caddy sends requests to the candidate while the flag is off, and only the `on` variant's searches are
+used for that feature's SLI gate. The 100-key OFREP probes verify a fresh fractional configuration, not each
+real user's assignment or every possible targeting context.
 
 ## Blast radius
 
-The four saved run records report measured blast radii of 0, 1, 0, and 0. The comparison below applies the lecture's approximate formula, failures ~ c + R x w x q x D, with c=5 observations, R=40 searches/s, the first user-facing weight w=0.10, and a common illustrative reaction interval D=12s. q is the user-failure share: 1 for a hang or a slow request timing out, 0.30 for the errors behavior, and 0.0027 for the observed stable 5xx floor. These estimates (not additional measured failures) are 53, 53, 19.4, and 5.13 respectively.
+The following are the measured values from the latest four canary and two flag records. The last column is an
+illustrative comparison using `failures ~ c + R x w x q x D`, with R=40 requests/s. For canary bad runs I use
+c=5, w=0.10, D=12s; for the hang q=1, for errors q=0.30, and for honest candidates q is that run's measured stable
+5xx floor. D=12s is an illustrative exposure allowance, not a measured or guaranteed maximum. The flag hang has
+c=0 counted bad observations, w=0.10, q=1, and D=11.5s, estimated from its observed headerless failures. The
+honest flag estimate uses c=5, w=0.50 (its last partial step), q=0.001552 and D=12s. These calculations are
+comparisons, not substitutes for the runner's measured failure counts.
 
-| run | behaviour | outcome | measured blast radius | c | w | q | D (s) | predicted |
+| run | strategy / behaviour | outcome | measured | c | w | q | D (s) | predicted |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| 20261128T130248Z-rc.1 | hang | rolled back | 0 | 5 | 0.10 | 1.00 | 12 | 53 |
-| 20261128T130406Z-rc.2 | honest | promoted | 1 | 5 | 0.10 | 0.0027 | 12 | 5.13 |
-| 20261128T130655Z-rc.3 | slow | rolled back | 0 | 5 | 0.10 | 1.00 | 12 | 53 |
-| 20261128T130802Z-rc.4 | errors | rolled back | 0 | 5 | 0.10 | 0.30 | 12 | 19.4 |
+| 20261128T133655Z-rc.1 | canary / hang | rolled back | 0 | 5 | 0.10 | 1.00 | 12 | 53 |
+| 20261128T133812Z-rc.2 | canary / honest | promoted | 2 | 5 | 0.10 | 0.002341 | 12 | 5.11 |
+| 20261128T134103Z-rc.3 | canary / slow | rolled back | 0 | 5 | 0.10 | 1.00 | 12 | 53 |
+| 20261128T134206Z-rc.4 | canary / errors | rolled back | 0 | 5 | 0.10 | 0.30 | 12 | 19.4 |
+| 20261128T134315Z-rc.1 | flag / hang | rolled back | 47 | 0 | 0.10 | 1.00 | 11.5 | 46 |
+| 20261128T134442Z-rc.2 | flag / honest | promoted | 1 | 5 | 0.50 | 0.001552 | 12 | 5.37 |
 
-The model describes exposure if a bad build receives user traffic while the gate accumulates evidence; the zeroes for bad candidates are lower because nginx shadow caught them before user answers. Shadow counted 40 searches for the hang, 411 for slow, and 209 for errors, while none of those candidates answered a user request. The honest run accumulated 825 shadow searches before user exposure, then promoted through weighted steps; its one residual failure is the candidate 5xx count after subtracting the stable floor. A larger first weight, longer query window, or slower 5-second loop raises the R x w x q x D term, potentially toward the 150 ceiling. The measured evidence, rather than the approximate formula, is authoritative for these runs.
+The model is not a substitute for the run measurements. Shadow caught all three bad canary builds before user
+answers, explaining their measured zeroes. The canary honest run's two residual 5xx are five candidate 5xx less the
+stable floor of three. In flag mode the hang answered 40 searches with the feature on, then stopped; the runner
+counted 46 headerless failures and four candidate 5xx, of which the stable floor accounts for three, giving 47.
+The honest flag run had ten candidate 5xx less a floor of nine, giving one. This flag hang shows why the first
+flagged percentage is only 10%: the 10s throughput window and 5s polling limited its observed radius to 47, below
+150. Larger initial exposure or a slower detection loop raises the `R x w x q x D` term.
 
 ## Change classification
 
-All four generated records classify this as a low-risk standard change: it follows the same documented, bounded process, preserves the stable service, begins with discarded shadow answers, and has a direct Caddy-admin rollback to 100/0/0. Starting the candidate, changing routing weights, promotion, and rollback are closed-loop actions because the script takes them from the predeclared plan and gate results. Prometheus reads are read-only; no human approval occurred or is claimed. In a production release I would require a person to approve the initial user-facing weight and final promotion when dependency health, traffic representativeness, or telemetry quality was uncertain, and would page an operator on a rollback or stale metrics. The practice verifies this course traffic and stack, not production behavior; the checker also reports no accepted Lab 3 submission receipt in this checkout, despite the declared student baseline matching the working tree.
+All six records declare a low-risk standard change. Stable is never restarted. Canary mode first mirrors and gates
+the candidate before its weighted user exposure; flag mode keeps the Lab 6 feature off until the candidate is
+deployed, then gates each declared percentage and verifies promotion or rollback through OFREP. Starting the
+candidate, applying percentages, changing Caddy routing, promotion, and rollback are closed-loop actions; Prometheus
+and flagd evaluations are read-only. The release rollback runbook is [release/flag-rollback-runbook.md](release/flag-rollback-runbook.md).
+It implements Lab 4 action ITSM-4-02, “Document and rehearse a flag rollback runbook that records each flag and
+change timestamp.” The recorded rollback applied 10% to 0% at 13:43:44Z and verified 0/100 fresh OFREP evaluations
+off at 13:43:47Z. This flag is Lab 6's `svcdesk-2-1`, not either Lab 4 shop flag (`adFailure` or
+`intlShippingSlowdown`); no claim is made that those original flags were changed. The same candidate's shadow run
+had already failed before user exposure; the flag run separately rehearsed rollback after user traffic had reached
+the candidate.
+
+## Postmortem action
+
+The accepted Lab 4 postmortem records Bug ITSM-4-02 with the action item “Document and rehearse a flag rollback
+runbook that records each flag and change timestamp.” The incident involved the shop flags `adFailure` and
+`intlShippingSlowdown`, and the postmortem notes that the recording did not retain individual rollback requests
+and their order. The Lab 6 implementation does not alter either shop flag: commit
+`031b555012258ebabc3a1b8010e5f5f5ee6f880b` changes `deploy.sh`, `deploy.config.yaml`, `release/compose.yml`, and
+adds [release/flag-rollback-runbook.md](release/flag-rollback-runbook.md) for the separate release flag
+`svcdesk-2-1`.
+
+For each automated flag update, `deploy.sh` records the exact flag name, UTC copy timestamp, previous and new
+percentages, and reason as a closed-loop action in `CHANGE.md` and `run.log`. It writes a new flag file with mode
+0644 and a strictly newer modification time, then verifies the result with 100 fresh OFREP evaluations. The
+rollback path sets the flag to 0% and does not report success unless all 100 evaluations return the off variant;
+those verification reads are recorded as read-only actions. The runbook gives both the automated behavior and
+manual recovery steps, including what to record and when to escalate while keeping stable service available.
+
+The saved flag-hang rehearsal in `changes/20261128T134315Z-rc.1/` shows the actual rollback: the script applied
+`svcdesk-2-1` from 10% to 0% at 13:43:44Z, read back 0/100 evaluations on at 13:43:47Z, wrote a
+`rolled-back` change record, and exited 3. This is evidence of the automated rehearsal under the checker, not a
+claim that a person performed or approved the action, nor a claim about changes to the Lab 4 shop flags. The
+manual runbook remains an operator procedure; its completion requires the operator to preserve the incident
+record and identify themselves, while the automated practice run demonstrates only the scripted change and
+verification path.

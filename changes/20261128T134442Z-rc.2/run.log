@@ -1,0 +1,68 @@
+13:44:43 candidate itsmlab.local/lab6-candidate:7688bb1483f4, stable ghcr.io/swasik/svcdesk-v2-seeded:2.0.0, strategy flag
+13:44:43 config: SLO window 30d; availability 0.995 (max burn 10); latency 0.99 under 0.21s (max burn 10); min_requests 150; interval 5s; timeout 170s; steps 10 25 50 % for 45 20 20 s
+13:44:43 Prometheus http://prometheus:9090; Caddy admin http://edge:2019
+13:44:43 weights now 100 0 0
+13:44:43 action [closed-loop] keep stable serving while preparing the candidate
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreate 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreated 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Starting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Started 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Waiting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Healthy 
+13:44:44 svcdesk-canary runs itsmlab.local/lab6-candidate:7688bb1483f4
+13:44:44 action [closed-loop] start svcdesk-canary with the candidate; health is readiness only
+13:44:44 action [closed-loop] applied flag svcdesk-2-1 at 2026-11-28T13:44:44Z: 100% -> 0%; reason: dark deployment before routing users to the candidate
+13:44:44 copied flag svcdesk-2-1 at 0% with mode 0644 and increasing mtime 1795873486
+13:44:45 flag svcdesk-2-1 at 0% currently returned 2/100 on probes; waiting for flagd reload (attempt 1/5)
+13:44:47 verified flag svcdesk-2-1 at 0%: 0/100 fresh OFREP evaluations on
+13:44:47 action [read-only] verified flag svcdesk-2-1 at 0%: 0/100 OFREP evaluations on
+13:44:47 weights now 0 100 0
+13:44:47 action [closed-loop] route users through the candidate with svcdesk-2-1 verified off
+13:44:47 action [closed-loop] applied flag svcdesk-2-1 at 2026-11-28T13:44:47Z: 0% -> 10%; reason: flag ramp step 1; evaluate only feature_flag_variant=on requests
+13:44:47 copied flag svcdesk-2-1 at 10% with mode 0644 and increasing mtime 1795873489
+13:44:49 flag svcdesk-2-1 at 10% currently returned 1/100 on probes; waiting for flagd reload (attempt 1/5)
+13:44:51 verified flag svcdesk-2-1 at 10%: 6/100 fresh OFREP evaluations on
+13:44:51 action [read-only] verified flag svcdesk-2-1 at 10%: 6/100 OFREP evaluations on
+13:44:52 flag step baseline: waiting for fresh feature_flag_variant=on samples
+13:44:57 action [read-only] read fresh flag-on counter baselines before 10% step
+13:45:02 action [read-only] read 10% flag-on SLIs at 3s: 22 searches, 0 errors, 0 slow
+13:45:07 action [read-only] read 10% flag-on SLIs at 8s: 46 searches, 0 errors, 0 slow
+13:45:12 action [read-only] read 10% flag-on SLIs at 13s: 69 searches, 0 errors, 0 slow
+13:45:17 action [read-only] read 10% flag-on SLIs at 18s: 89 searches, 1 errors, 0 slow
+13:45:22 action [read-only] read 10% flag-on SLIs at 23s: 113 searches, 1 errors, 0 slow
+13:45:27 action [read-only] read 10% flag-on SLIs at 28s: 131 searches, 1 errors, 0 slow
+13:45:32 action [read-only] read 10% flag-on SLIs at 33s: 151 searches, 1 errors, 0 slow
+13:45:38 action [read-only] read 10% flag-on SLIs at 38s: 172 searches, 1 errors, 0 slow
+13:45:43 action [read-only] read 10% flag-on SLIs at 44s: 210 searches, 1 errors, 0 slow
+13:45:48 action [read-only] read 10% flag-on SLIs at 49s: 229 searches, 1 errors, 0 slow
+13:45:48 flag-on step 10% passed: 229 searches; availability 0.004366812227 <= 0.05; latency 0 <= 0.1
+13:45:48 action [closed-loop] applied flag svcdesk-2-1 at 2026-11-28T13:45:48Z: 10% -> 25%; reason: flag ramp step 2; evaluate only feature_flag_variant=on requests
+13:45:48 copied flag svcdesk-2-1 at 25% with mode 0644 and increasing mtime 1795873550
+13:45:49 verified flag svcdesk-2-1 at 25%: 19/100 fresh OFREP evaluations on
+13:45:49 action [read-only] verified flag svcdesk-2-1 at 25%: 19/100 OFREP evaluations on
+13:45:49 flag step baseline: waiting for fresh feature_flag_variant=on samples
+13:45:54 action [read-only] read fresh flag-on counter baselines before 25% step
+13:45:59 action [read-only] read 25% flag-on SLIs at 3s: 49 searches, 0 errors, 0 slow
+13:46:04 action [read-only] read 25% flag-on SLIs at 8s: 99 searches, 1 errors, 0 slow
+13:46:10 action [read-only] read 25% flag-on SLIs at 13s: 145 searches, 1 errors, 0 slow
+13:46:15 action [read-only] read 25% flag-on SLIs at 19s: 201 searches, 1 errors, 0 slow
+13:46:20 action [read-only] read 25% flag-on SLIs at 24s: 253 searches, 1 errors, 0 slow
+13:46:20 flag-on step 25% passed: 253 searches; availability 0.00395256917 <= 0.05; latency 0 <= 0.1
+13:46:20 action [closed-loop] applied flag svcdesk-2-1 at 2026-11-28T13:46:20Z: 25% -> 50%; reason: flag ramp step 3; evaluate only feature_flag_variant=on requests
+13:46:20 copied flag svcdesk-2-1 at 50% with mode 0644 and increasing mtime 1795873582
+13:46:21 verified flag svcdesk-2-1 at 50%: 53/100 fresh OFREP evaluations on
+13:46:21 action [read-only] verified flag svcdesk-2-1 at 50%: 53/100 OFREP evaluations on
+13:46:21 flag step baseline: waiting for fresh feature_flag_variant=on samples
+13:46:26 action [read-only] read fresh flag-on counter baselines before 50% step
+13:46:31 action [read-only] read 50% flag-on SLIs at 3s: 100 searches, 0 errors, 0 slow
+13:46:37 action [read-only] read 50% flag-on SLIs at 8s: 206 searches, 0 errors, 0 slow
+13:46:42 action [read-only] read 50% flag-on SLIs at 14s: 321 searches, 1 errors, 0 slow
+13:46:47 action [read-only] read 50% flag-on SLIs at 19s: 422 searches, 1 errors, 0 slow
+13:46:52 action [read-only] read 50% flag-on SLIs at 24s: 524 searches, 1 errors, 0 slow
+13:46:52 flag-on step 50% passed: 524 searches; availability 0.001908396947 <= 0.05; latency 0 <= 0.1
+13:46:52 action [closed-loop] applied flag svcdesk-2-1 at 2026-11-28T13:46:52Z: 50% -> 100%; reason: all configured flag steps passed; promote the candidate
+13:46:52 copied flag svcdesk-2-1 at 100% with mode 0644 and increasing mtime 1795873614
+13:46:53 verified flag svcdesk-2-1 at 100%: 100/100 fresh OFREP evaluations on
+13:46:53 action [read-only] verified flag svcdesk-2-1 at 100%: 100/100 OFREP evaluations on
+13:46:53 record: /tmp/itsmlab6-2t4f6bpm/run-6-rc.2/record/CHANGE.md
+13:46:53 outcome: promoted - all feature-flag steps passed; svcdesk-2-1 verified on for 100/100 probes (130 s)

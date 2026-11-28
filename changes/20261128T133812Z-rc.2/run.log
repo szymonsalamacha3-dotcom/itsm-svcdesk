@@ -1,0 +1,55 @@
+13:38:13 candidate itsmlab.local/lab6-candidate:7688bb1483f4, stable ghcr.io/swasik/svcdesk-v2-seeded:2.0.0, strategy canary
+13:38:13 config: SLO window 30d; availability 0.995 (max burn 10); latency 0.99 under 0.21s (max burn 10); min_requests 150; interval 5s; timeout 170s; steps 10 50 % for 45 20 s
+13:38:13 Prometheus http://prometheus:9090; Caddy admin http://edge:2019
+13:38:13 weights now 100 0 0
+13:38:13 action [closed-loop] keep stable serving while preparing the candidate
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreate 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreated 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Starting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Started 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Waiting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Healthy 
+13:38:15 svcdesk-canary runs itsmlab.local/lab6-candidate:7688bb1483f4
+13:38:15 action [closed-loop] start svcdesk-canary with the candidate; health is readiness only
+13:38:15 weights now 0 0 100
+13:38:15 action [closed-loop] route user requests through nginx shadow; candidate answers are discarded
+13:38:20 action [read-only] query Prometheus for canary target health before shadow evaluation
+13:38:20 action [read-only] read shadow SLIs at 3s: 9 searches, 0 errors, 0 slow
+13:38:25 action [read-only] read shadow SLIs at 8s: 209 searches, 1 errors, 0 slow
+13:38:30 action [read-only] read shadow SLIs at 13s: 409 searches, 1 errors, 0 slow
+13:38:35 action [read-only] read shadow SLIs at 18s: 608 searches, 1 errors, 0 slow
+13:38:35 shadow passed: 608 completed candidate searches and 4 fresh build samples
+13:38:35 weights now 100 0 0
+13:38:35 action [closed-loop] end shadow phase and restore stable-only routing
+13:38:35 step baseline: waiting for a scrape after stable-only routing
+13:38:41 action [read-only] read fresh canary counter baselines before 10% step
+13:38:41 weights now 90 10 0
+13:38:41 action [closed-loop] set weighted canary step to 10%
+13:38:46 action [read-only] read 10% canary SLIs at 3s: 16 searches, 0 errors, 0 slow
+13:38:51 action [read-only] read 10% canary SLIs at 8s: 26 searches, 0 errors, 0 slow
+13:38:56 action [read-only] read 10% canary SLIs at 13s: 46 searches, 0 errors, 0 slow
+13:39:01 action [read-only] read 10% canary SLIs at 18s: 66 searches, 0 errors, 0 slow
+13:39:06 action [read-only] read 10% canary SLIs at 23s: 86 searches, 0 errors, 0 slow
+13:39:11 action [read-only] read 10% canary SLIs at 28s: 106 searches, 0 errors, 0 slow
+13:39:16 action [read-only] read 10% canary SLIs at 33s: 126 searches, 0 errors, 0 slow
+13:39:22 action [read-only] read 10% canary SLIs at 38s: 146 searches, 0 errors, 0 slow
+13:39:27 action [read-only] read 10% canary SLIs at 44s: 166 searches, 0 errors, 0 slow
+13:39:32 action [read-only] read 10% canary SLIs at 49s: 186 searches, 0 errors, 0 slow
+13:39:32 canary step 10% passed: 186 searches; availability 0 <= 0.05; latency 0 <= 0.1
+13:39:32 weights now 100 0 0
+13:39:32 action [closed-loop] pause candidate traffic and route all user requests to stable
+13:39:32 step baseline: waiting for a scrape after stable-only routing
+13:39:37 step baseline: waiting for a scrape after stable-only routing
+13:39:42 action [read-only] read fresh canary counter baselines before 50% step
+13:39:42 weights now 50 50 0
+13:39:42 action [closed-loop] set weighted canary step to 50%
+13:39:47 action [read-only] read 50% canary SLIs at 3s: 0 searches, 0 errors, 0 slow
+13:39:52 action [read-only] read 50% canary SLIs at 8s: 50 searches, 1 errors, 0 slow
+13:39:57 action [read-only] read 50% canary SLIs at 13s: 150 searches, 1 errors, 0 slow
+13:40:02 action [read-only] read 50% canary SLIs at 18s: 250 searches, 2 errors, 0 slow
+13:40:08 action [read-only] read 50% canary SLIs at 23s: 350 searches, 2 errors, 0 slow
+13:40:08 canary step 50% passed: 350 searches; availability 0.005714285714 <= 0.05; latency 0 <= 0.1
+13:40:08 weights now 0 100 0
+13:40:08 action [closed-loop] set Caddy weights 0/100/0 to promote the candidate
+13:40:08 record: /tmp/itsmlab6-2t4f6bpm/run-2-rc.2/record/CHANGE.md
+13:40:08 outcome: promoted - shadow and all weighted canary steps passed; final canary served 350 requests at 50% (116 s)

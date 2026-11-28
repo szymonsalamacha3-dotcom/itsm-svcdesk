@@ -1,0 +1,37 @@
+13:43:15 candidate itsmlab.local/lab6-candidate:c32922f9af82, stable ghcr.io/swasik/svcdesk-v2-seeded:2.0.0, strategy flag
+13:43:15 config: SLO window 30d; availability 0.995 (max burn 10); latency 0.99 under 0.21s (max burn 10); min_requests 150; interval 5s; timeout 170s; steps 10 25 50 % for 45 20 20 s
+13:43:15 Prometheus http://prometheus:9090; Caddy admin http://edge:2019
+13:43:15 weights now 100 0 0
+13:43:15 action [closed-loop] keep stable serving while preparing the candidate
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreate 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreated 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Starting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Started 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Waiting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Healthy 
+13:43:16 svcdesk-canary runs itsmlab.local/lab6-candidate:c32922f9af82
+13:43:16 action [closed-loop] start svcdesk-canary with the candidate; health is readiness only
+13:43:16 action [closed-loop] applied flag svcdesk-2-1 at 2026-11-28T13:43:16Z: 100% -> 0%; reason: dark deployment before routing users to the candidate
+13:43:16 copied flag svcdesk-2-1 at 0% with mode 0644 and increasing mtime 1795873398
+13:43:18 flag svcdesk-2-1 at 0% currently returned 16/100 on probes; waiting for flagd reload (attempt 1/5)
+13:43:20 verified flag svcdesk-2-1 at 0%: 0/100 fresh OFREP evaluations on
+13:43:20 action [read-only] verified flag svcdesk-2-1 at 0%: 0/100 OFREP evaluations on
+13:43:20 weights now 0 100 0
+13:43:20 action [closed-loop] route users through the candidate with svcdesk-2-1 verified off
+13:43:20 action [closed-loop] applied flag svcdesk-2-1 at 2026-11-28T13:43:20Z: 0% -> 10%; reason: flag ramp step 1; evaluate only feature_flag_variant=on requests
+13:43:20 copied flag svcdesk-2-1 at 10% with mode 0644 and increasing mtime 1795873402
+13:43:21 flag svcdesk-2-1 at 10% currently returned 5/100 on probes; waiting for flagd reload (attempt 1/5)
+13:43:24 verified flag svcdesk-2-1 at 10%: 13/100 fresh OFREP evaluations on
+13:43:24 action [read-only] verified flag svcdesk-2-1 at 10%: 13/100 OFREP evaluations on
+13:43:24 flag step baseline: waiting for fresh feature_flag_variant=on samples
+13:43:29 action [read-only] read fresh flag-on counter baselines before 10% step
+13:43:34 action [read-only] read 10% flag-on SLIs at 3s: 14 searches, 0 errors, 0 slow
+13:43:39 action [read-only] read 10% flag-on SLIs at 8s: 32 searches, 0 errors, 0 slow
+13:43:44 action [read-only] read 10% flag-on SLIs at 13s: 32 searches, 0 errors, 0 slow
+13:43:44 action [closed-loop] applied flag svcdesk-2-1 at 2026-11-28T13:43:44Z: 10% -> 0%; reason: rollback: flag-on throughput stopped at 10%: 0 completed in 10s, expected at least 10
+13:43:44 copied flag svcdesk-2-1 at 0% with mode 0644 and increasing mtime 1795873426
+13:43:45 flag svcdesk-2-1 at 0% currently returned 2/100 on probes; waiting for flagd reload (attempt 1/5)
+13:43:47 verified flag svcdesk-2-1 at 0%: 0/100 fresh OFREP evaluations on
+13:43:48 action [read-only] verified flag svcdesk-2-1 at 0%: 0/100 OFREP evaluations on
+13:43:48 record: /tmp/itsmlab6-2t4f6bpm/run-5-rc.1/record/CHANGE.md
+13:43:48 outcome: rolled-back - flag-on throughput stopped at 10%: 0 completed in 10s, expected at least 10 (33 s)
