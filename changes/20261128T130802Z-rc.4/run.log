@@ -1,0 +1,21 @@
+13:08:03 candidate itsmlab.local/lab6-candidate:739cfdbc3f3f, stable ghcr.io/swasik/svcdesk-v2-seeded:2.0.0, strategy canary
+13:08:03 config: SLO window 30d; availability 0.995 (max burn 10); latency 0.99 under 0.21s (max burn 10); min_requests 150; interval 5s; timeout 170s; steps 10 50 % for 45 20 s
+13:08:03 Prometheus http://prometheus:9090; Caddy admin http://edge:2019
+13:08:03 weights now 100 0 0
+13:08:03 action [closed-loop] keep stable serving while preparing the candidate
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreate 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreated 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Starting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Started 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Waiting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Healthy 
+13:08:04 svcdesk-canary runs itsmlab.local/lab6-candidate:739cfdbc3f3f
+13:08:04 action [closed-loop] start svcdesk-canary with the candidate; health is readiness only
+13:08:04 weights now 0 0 100
+13:08:04 action [closed-loop] route user requests through nginx shadow; candidate answers are discarded
+13:08:09 action [read-only] query Prometheus for canary target health before shadow evaluation
+13:08:09 action [read-only] read shadow SLIs at 3s: 16 searches, 7 errors, 0 slow
+13:08:09 weights now 100 0 0
+13:08:09 action [closed-loop] set Caddy weights 100/0/0 to roll back
+13:08:09 record: /tmp/itsmlab6-l_c8ilpy/run-4-rc.4/record/CHANGE.md
+13:08:09 outcome: rolled-back - shadow availability 7/16 (0.4375) exceeds 0.05 (7 s)
